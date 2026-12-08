@@ -1,0 +1,58 @@
+// The cost of a call: filtered out (the fast path), and passed to a
+// sink that keeps one record, as text and as JSON.
+
+use pkg::{JsonSink, Level, Logger, MemorySink, Record, TextSink, kv};
+use core::bench::Bench;
+use core::hint::black_box;
+use core::io::sink;
+
+#[bench]
+fn global_disabled(b: Bench) {
+    pkg::set_logger(Logger::new().sink(MemorySink::last(1)).level(Level::Info));
+    b.iter(|| pkg::debug(black_box("skipped")));
+    pkg::reset();
+}
+
+#[bench]
+fn global_disabled_with_fields(b: Bench) {
+    pkg::set_logger(Logger::new().sink(MemorySink::last(1)).level(Level::Info));
+    b.iter(|| pkg::debug("skipped", [kv("user", black_box("ann")), kv("n", 3)]));
+    pkg::reset();
+}
+
+#[bench]
+fn global_enabled_check(b: Bench) {
+    pkg::set_logger(Logger::new().sink(MemorySink::last(1)).level(Level::Info));
+    b.iter(|| pkg::enabled(black_box(Level::Debug)));
+    pkg::reset();
+}
+
+#[bench]
+fn logger_disabled(b: Bench) {
+    let l = Logger::new().sink(MemorySink::last(1)).target("db");
+    b.iter(|| l.trace(black_box("skipped")));
+}
+
+#[bench]
+fn logger_to_memory(b: Bench) {
+    let l = Logger::new().sink(MemorySink::last(1)).with("req", 7);
+    b.iter(|| l.info(black_box("served"), [kv("ms", 3), kv("path", "/a")]));
+}
+
+#[bench]
+fn logger_text_to_null(b: Bench) {
+    let l = Logger::new().sink(TextSink::new(sink()));
+    b.iter(|| l.info(black_box("served"), [kv("ms", 3), kv("path", "/a b")]));
+}
+
+#[bench]
+fn logger_json_to_null(b: Bench) {
+    let l = Logger::new().sink(JsonSink::new(sink()));
+    b.iter(|| l.info(black_box("served"), [kv("ms", 3), kv("path", "/a b")]));
+}
+
+#[bench]
+fn format_text(b: Bench) {
+    let r = Record::new(Level::Info, "http", "served", [kv("ms", 3), kv("path", "/a b"), kv("ok", true)]);
+    b.iter(|| black_box(r).to_text());
+}

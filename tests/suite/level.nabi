@@ -1,0 +1,19 @@
+use sup::expect;
+use pkg::Level;
+
+#[test]
+fn order_and_names() {
+    expect(Level::Error < Level::Warn && Level::Warn < Level::Info, "order");
+    expect(Level::Info < Level::Debug && Level::Debug < Level::Trace, "order 2");
+    let names: List<str> = [];
+    for l in Level::ALL { names.push(l.as_str()); }
+    expect(names == ["error", "warn", "info", "debug", "trace"], "names");
+    for l in Level::ALL {
+        expect(Level::from_str(l.as_str()) == l, f"round trip {l}");
+        expect(Level::from_str(l.as_upper()) == l, f"upper {l}");
+        expect(f"{l}" == l.as_str(), "display");
+    }
+    expect(Level::from_str("Warning") == Level::Warn, "warning");
+    expect(Level::from_str("") == none && Level::from_str("off") == none, "not levels");
+    expect(Level::Error.rank() == 1u8 && Level::Trace.rank() == 5u8, "ranks");
+}

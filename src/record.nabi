@@ -1,0 +1,351 @@
+//! `Record`: one log event. `Value` / `Field` / `kv`: its key-value
+//! fields. `to_text` / `to_json` render a record as the built-in sinks
+//! do, for sinks of your own.
+
+use pkg::Level;
+use std::time::{DateTime, SystemTime};
+
+/// A field's value: what a log line can show without losing the type
+/// (JSON keeps numbers and booleans apart from text).
+///
+/// ```nabi
+/// use log::Value;
+/// assert(Value::Int(3).to_str() == "3");
+/// assert(Value::Str("a b").to_str() == "a b");
+/// ```
+#[derive(Clone, PartialEq, Debug)]
+pub enum Value {
+    Str(str),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+}
+
+impl Value {
+    /// The value as plain text, unquoted.
+    ///
+    /// ```nabi
+    /// assert(log::Value::Bool(true).to_str() == "true");
+    /// ```
+    pub fn to_str(self) -> str {
+        match self {
+            Value::Str(s) => s,
+            Value::Int(n) => f"{n}",
+            Value::Float(x) => float_str(x),
+            Value::Bool(b) => if b { "true" } else { "false" },
+        }
+    }
+}
+
+impl Display for Value {
+    fn fmt(self, ref f: Formatter) throws (FmtError) { try f.write_str(self.to_str()) }
+}
+
+/// A type a field can hold. Implemented for `str`, `char`, `bool`, the
+/// integers and the floats; format anything else first
+/// (`kv("err", f"{e}")`).
+///
+/// ```nabi
+/// use log::ToValue;
+/// assert(7u8.to_value() == log::Value::Int(7));
+/// ```
+pub trait ToValue {
+    fn to_value(self) -> Value;
+}
+
+impl ToValue for Value {
+    fn to_value(self) -> Value { self }
+}
+impl ToValue for str {
+    fn to_value(self) -> Value { Value::Str(self) }
+}
+impl ToValue for char {
+    fn to_value(self) -> Value { Value::Str(f"{self}") }
+}
+impl ToValue for bool {
+    fn to_value(self) -> Value { Value::Bool(self) }
+}
+impl ToValue for i8 {
+    fn to_value(self) -> Value { Value::Int(self as i64) }
+}
+impl ToValue for i16 {
+    fn to_value(self) -> Value { Value::Int(self as i64) }
+}
+impl ToValue for i32 {
+    fn to_value(self) -> Value { Value::Int(self as i64) }
+}
+impl ToValue for i64 {
+    fn to_value(self) -> Value { Value::Int(self) }
+}
+impl ToValue for isize {
+    fn to_value(self) -> Value { Value::Int(self as i64) }
+}
+impl ToValue for u8 {
+    fn to_value(self) -> Value { Value::Int(self as i64) }
+}
+impl ToValue for u16 {
+    fn to_value(self) -> Value { Value::Int(self as i64) }
+}
+impl ToValue for u32 {
+    fn to_value(self) -> Value { Value::Int(self as i64) }
+}
+// Past i64::MAX a u64 keeps its digits as text.
+impl ToValue for u64 {
+    fn to_value(self) -> Value {
+        if self <= 9223372036854775807u64 { Value::Int(self as i64) } else { Value::Str(f"{self}") }
+    }
+}
+impl ToValue for usize {
+    fn to_value(self) -> Value { (self as u64).to_value() }
+}
+impl ToValue for f32 {
+    fn to_value(self) -> Value { Value::Float(self as f64) }
+}
+impl ToValue for f64 {
+    fn to_value(self) -> Value { Value::Float(self) }
+}
+
+/// One key-value pair of a record.
+///
+/// ```nabi
+/// let f = log::kv("user", "ann");
+/// assert(f.key == "user" && f.value == log::Value::Str("ann"));
+/// ```
+#[derive(Clone, PartialEq, Debug)]
+pub struct Field {
+    pub key: str;
+    pub value: Value;
+}
+
+/// The field `key` = `value`.
+///
+/// ```nabi
+/// log::info("saved", [log::kv("rows", 12), log::kv("table", "users")]);
+/// ```
+pub fn kv<T: ToValue>(key: str, value: T) -> Field {
+    Field { key: key, value: value.to_value() }
+}
+
+/// One log event, as sinks receive it.
+///
+/// ```nabi
+/// let r = log::Record::new(log::Level::Info, "db", "connected", [log::kv("ms", 4)]);
+/// assert(r.field("ms") == log::Value::Int(4));
+/// ```
+#[derive(Clone, Debug)]
+pub struct Record {
+    pub level: Level;
+    /// Where it comes from (`db::pool`); empty for none.
+    pub target: str;
+    pub message: str;
+    /// The logger's fixed fields, then the call's, in order.
+    pub fields: List<Field>;
+    pub time: SystemTime;
+}
+
+impl Record {
+    /// A record stamped with the current time.
+    ///
+    /// ```nabi
+    /// let r = log::Record::new(log::Level::Warn, "", "disk low", []);
+    /// assert(r.level == log::Level::Warn);
+    /// ```
+    pub fn new(level: Level, target: str, message: str, fields: List<Field> = []) -> Record {
+        Record { level: level, target: target, message: message, fields: fields, time: SystemTime::now() }
+    }
+
+    /// The value of the last field named `key`.
+    ///
+    /// ```nabi
+    /// let r = log::Record::new(log::Level::Info, "", "m", [log::kv("a", 1), log::kv("a", 2)]);
+    /// assert(r.field("a") == log::Value::Int(2));
+    /// assert(r.field("b") == none);
+    /// ```
+    pub fn field(self, key: str) -> Value | none {
+        let i = self.fields.len();
+        while i > 0 {
+            i -= 1;
+            if self.fields[i].key == key { return self.fields[i].value; }
+        }
+        none
+    }
+
+    /// The record as one text line, without the line end:
+    /// `2026-12-08T13:45:01.123Z INFO  db: connected user=ann`. `time`
+    /// leaves the timestamp in or out; `color` paints the level with
+    /// ANSI colors.
+    ///
+    /// ```nabi
+    /// let r = log::Record::new(log::Level::Info, "db", "connected", [log::kv("user", "ann lee")]);
+    /// assert(r.to_text(false, false) == "INFO  db: connected user=\"ann lee\"");
+    /// ```
+    pub fn to_text(self, time: bool = true, color: bool = false) -> str {
+        let out = StrBuf::new();
+        if time {
+            out.push_str(rfc3339(self.time));
+            out.push(' ');
+        }
+        let name = self.level.as_upper();
+        if color {
+            out.push_str(paint(self.level));
+            out.push_str(name);
+            out.push_str("\x1b[0m");
+        } else {
+            out.push_str(name);
+        }
+        for _ in name.len()..6 { out.push(' '); }
+        if !self.target.is_empty() {
+            out.push_str(self.target);
+            out.push_str(": ");
+        }
+        out.push_str(self.message);
+        for f in self.fields {
+            out.push(' ');
+            out.push_str(f.key);
+            out.push('=');
+            match f.value {
+                Value::Str(s) => text_str(out, s),
+                v => out.push_str(v.to_str()),
+            }
+        }
+        out.to_str()
+    }
+
+    /// The record as one JSON object, without the line end:
+    /// `{"time":"..","level":"info","target":"db","msg":"..",<fields>}`.
+    /// `target` is left out when empty; a field named `time`, `level`,
+    /// `target` or `msg` is written with a `_` in front. A float that
+    /// is not finite is written as a string (`"NaN"`).
+    ///
+    /// ```nabi
+    /// let r = log::Record::new(log::Level::Error, "", "boom", [log::kv("code", 2), log::kv("msg", "x")]);
+    /// let j = r.to_json();
+    /// assert(j.ends_with("\"level\":\"error\",\"msg\":\"boom\",\"code\":2,\"_msg\":\"x\"}"));
+    /// ```
+    pub fn to_json(self) -> str {
+        let out = StrBuf::new();
+        out.push_str("{\"time\":\"");
+        out.push_str(rfc3339(self.time));
+        out.push_str("\",\"level\":\"");
+        out.push_str(self.level.as_str());
+        out.push('"');
+        if !self.target.is_empty() {
+            out.push_str(",\"target\":");
+            json_str(out, self.target);
+        }
+        out.push_str(",\"msg\":");
+        json_str(out, self.message);
+        for f in self.fields {
+            out.push(',');
+            let k = match f.key {
+                "time" | "level" | "target" | "msg" => "_" + f.key,
+                k => k,
+            };
+            json_str(out, k);
+            out.push(':');
+            match f.value {
+                Value::Str(s) => json_str(out, s),
+                Value::Int(n) => out.push_str(f"{n}"),
+                Value::Float(x) => {
+                    if x.is_finite() { out.push_str(json_float(x)); } else { json_str(out, f"{x}"); }
+                },
+                Value::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+            }
+        }
+        out.push('}');
+        out.to_str()
+    }
+}
+
+/// `t` as RFC 3339 in UTC with milliseconds: `2026-12-08T13:45:01.123Z`.
+///
+/// ```nabi
+/// let t = std::time::SystemTime::from_unix(1765201501, 123456789u32);
+/// assert(log::rfc3339(t) == "2025-12-08T13:45:01.123Z");
+/// ```
+pub fn rfc3339(t: SystemTime) -> str {
+    let d = DateTime::from_unix(t.unix_secs(), 0u32);
+    let ms = t.subsec_nanos() / 1000000u32;
+    f"{d.year():04}-{d.month():02}-{d.day():02}T{d.hour():02}:{d.minute():02}:{d.second():02}.{ms:03}Z"
+}
+
+fn paint(l: Level) -> str {
+    match l {
+        Level::Error => "\x1b[1;31m",
+        Level::Warn => "\x1b[1;33m",
+        Level::Info => "\x1b[32m",
+        Level::Debug => "\x1b[34m",
+        Level::Trace => "\x1b[35m",
+    }
+}
+
+/// `s` bare when it is one plain word, else quoted with `\"`, `\\`,
+/// `\n`, `\r`, `\t` and `\u{..}` escapes.
+fn text_str(out: StrBuf, s: str) {
+    let plain = !s.is_empty();
+    for c in s.chars() {
+        if c == ' ' || c == '"' || c == '=' || c == '\\' || c.is_control() || c.is_whitespace() {
+            plain = false;
+            break;
+        }
+    }
+    if plain {
+        out.push_str(s);
+        return;
+    }
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => {
+                if c.is_control() { out.push_str(f"\\u{{{c as u32:x}}}"); } else { out.push(c); }
+            },
+        }
+    }
+    out.push('"');
+}
+
+const HEX: str = "0123456789abcdef";
+
+/// `s` as a JSON string (RFC 8259 escapes).
+fn json_str(out: StrBuf, s: str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => {
+                let n = c as u32;
+                if n < 0x20u32 || n == 0x7fu32 {
+                    out.push_str("\\u00");
+                    out.push_str(HEX[(n >> 4) as usize:(n >> 4) as usize + 1]);
+                    out.push_str(HEX[(n & 15u32) as usize:(n & 15u32) as usize + 1]);
+                } else {
+                    out.push(c);
+                }
+            },
+        }
+    }
+    out.push('"');
+}
+
+/// A finite float as a JSON number: always with a `.` or an exponent,
+/// so readers see a float.
+fn json_float(x: f64) -> str {
+    let s = float_str(x);
+    if s.contains(".") || s.contains("e") || s.contains("E") { s } else { s + ".0" }
+}
+
+/// The shortest digits that read back as `x`; an exponent below 1e-6
+/// and from 1e21 on.
+fn float_str(x: f64) -> str {
+    let a = x.abs();
+    if x.is_finite() && a != 0.0 && (a < 1e-6 || a >= 1e21) { f"{x:e}" } else { f"{x}" }
+}

@@ -1,0 +1,100 @@
+//! `Level`: how much a record matters, from `Error` (least verbose) to
+//! `Trace` (most).
+
+/// A record's severity. Ordered by verbosity: `Error < Warn < Info <
+/// Debug < Trace`, so `level <= max` is "enabled at `max`".
+///
+/// ```nabi
+/// use log::Level;
+/// assert(Level::Warn < Level::Debug);
+/// assert(Level::Info.as_str() == "info");
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Level {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+impl Level {
+    /// Every level, least verbose first.
+    ///
+    /// ```nabi
+    /// assert(log::Level::ALL.len() == 5);
+    /// ```
+    pub const ALL: [Level; 5] = [Level::Error, Level::Warn, Level::Info, Level::Debug, Level::Trace];
+
+    /// The lowercase name: `error`, `warn`, `info`, `debug`, `trace`.
+    ///
+    /// ```nabi
+    /// assert(log::Level::Trace.as_str() == "trace");
+    /// ```
+    pub fn as_str(self) -> str {
+        match self {
+            Level::Error => "error",
+            Level::Warn => "warn",
+            Level::Info => "info",
+            Level::Debug => "debug",
+            Level::Trace => "trace",
+        }
+    }
+
+    /// The uppercase name, as text output shows it.
+    ///
+    /// ```nabi
+    /// assert(log::Level::Warn.as_upper() == "WARN");
+    /// ```
+    pub fn as_upper(self) -> str {
+        match self {
+            Level::Error => "ERROR",
+            Level::Warn => "WARN",
+            Level::Info => "INFO",
+            Level::Debug => "DEBUG",
+            Level::Trace => "TRACE",
+        }
+    }
+
+    /// 1 (`Error`) to 5 (`Trace`); 0 is "off" in a filter.
+    ///
+    /// ```nabi
+    /// assert(log::Level::Error.rank() == 1u8);
+    /// ```
+    pub fn rank(self) -> u8 {
+        match self {
+            Level::Error => 1u8,
+            Level::Warn => 2u8,
+            Level::Info => 3u8,
+            Level::Debug => 4u8,
+            Level::Trace => 5u8,
+        }
+    }
+
+    /// A level by name, any case (`"WARN"`, `"warning"` too); `none`
+    /// for anything else.
+    ///
+    /// ```nabi
+    /// assert(log::Level::from_str("Debug") == log::Level::Debug);
+    /// assert(log::Level::from_str("loud") == none);
+    /// ```
+    pub fn from_str(s: str) -> Level | none {
+        match s.to_lowercase() {
+            "error" => Level::Error,
+            "warn" | "warning" => Level::Warn,
+            "info" => Level::Info,
+            "debug" => Level::Debug,
+            "trace" => Level::Trace,
+            _ => none,
+        }
+    }
+
+    pub(pkg) fn of_rank(r: u8) -> Level | none {
+        if r == 0u8 || r > 5u8 { return none; }
+        Level::ALL[(r - 1u8) as usize]
+    }
+}
+
+impl Display for Level {
+    fn fmt(self, ref f: Formatter) throws (FmtError) { try f.write_str(self.as_str()) }
+}

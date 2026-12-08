@@ -1,0 +1,50 @@
+//! Tests: levels, the filter and its errors, record text and JSON,
+//! the sinks, loggers and child loggers, the installed logger, threads.
+
+mod filter;
+mod global;
+mod level;
+mod logger;
+mod record;
+mod sink;
+mod threads;
+
+use core::convert::AsBytes;
+use core::io::IoError;
+use core::sync::Mutex;
+
+pub fn expect(ok: bool, what: str) {
+    if !ok { panic(f"check failed: {what}"); }
+}
+
+/// A `Write` that keeps what it gets; copies share it.
+pub struct Buf {
+    bytes: Mutex<List<u8>>;
+    pub flushes: Mutex<i64>;
+}
+
+impl Buf {
+    pub fn new() -> Buf { Buf { bytes: Mutex::new(List::new()), flushes: Mutex::new(0) } }
+
+    pub fn text(self) -> str {
+        using g = self.bytes.lock() { let l = g.get();
+            str::from_utf8_lossy(l[0:l.len()]) }
+    }
+
+    pub fn flushed(self) -> i64 { self.flushes.with(|n| n) }
+}
+
+impl Write for Buf {
+    fn write<B: AsBytes>(ref self, buf: B) throws (IoError) -> usize {
+        let b = buf.byte_slice();
+        using g = self.bytes.lock() {
+            let l = g.get();
+            for x in b { l.push(x); }
+        }
+        b.len()
+    }
+
+    fn flush(ref self) throws (IoError) {
+        using g = self.flushes.lock() { g.set(g.get() + 1); }
+    }
+}

@@ -1,0 +1,76 @@
+//! Leveled, structured logging. A record has a `Level`, a target (the
+//! part of the program it comes from, `db::pool`), a message and
+//! key-value fields; a `Logger` filters it and hands it to its sinks:
+//! text lines, JSON lines, any `Write`, memory, or a `Sink` of your own.
+//!
+//! `init()` installs a logger that writes text to standard error,
+//! filtered by `NABI_LOG` (`warn,http=debug,db::pool=trace`); the
+//! module's functions (`info`, `warn`, ..) then log through it. A call
+//! above the filter's most verbose level costs one atomic load.
+
+pub mod filter;
+pub mod level;
+pub mod logger;
+pub mod record;
+pub mod sink;
+
+pub use filter::{Filter, FilterError};
+pub use level::Level;
+pub use logger::{Logger, debug, enabled, error, flush, info, lazy, log, reset, set_logger, trace, warn};
+pub use record::{Field, Record, ToValue, Value, kv, rfc3339};
+pub use sink::{Console, JsonSink, MemorySink, Sink, TextSink};
+
+use std::env;
+
+/// The variable `init` reads the filter from.
+///
+/// ```nabi
+/// assert(log::ENV == "NABI_LOG");
+/// ```
+pub const ENV: str = "NABI_LOG";
+
+/// Install a logger that writes text lines to standard error, filtered
+/// by `NABI_LOG`, or at `info` when it is unset or empty. A directive
+/// `NABI_LOG` gets wrong is skipped with a warning that says what to
+/// write.
+///
+/// ```nabi
+/// log::init();
+/// log::info("ready");
+/// ```
+pub fn init() { init_from_env(ENV); }
+
+/// `init` with the filter from the variable `var` (an app's own,
+/// `MYAPP_LOG`), and `default` when it is unset or empty.
+///
+/// ```nabi
+/// log::init_from_env("MYAPP_LOG", "warn");
+/// ```
+pub fn init_from_env(var: str, default: str = "info") {
+    let text = try env::var(var) catch _ { "" };
+    let (f, errs) = Filter::parse_lenient(if text.trim().is_empty() { default } else { text });
+    for e in errs { eprintln(f"log: {var}: {e}"); }
+    set_logger(Logger::new().sink(TextSink::stderr()).filter(f));
+}
+
+/// Install a logger that writes JSON lines to standard error, filtered
+/// as `init` does.
+///
+/// ```nabi
+/// log::init_json();
+/// log::info("ready", [log::kv("port", 8080)]);
+/// ```
+pub fn init_json(var: str = ENV, default: str = "info") {
+    let text = try env::var(var) catch _ { "" };
+    let (f, errs) = Filter::parse_lenient(if text.trim().is_empty() { default } else { text });
+    for e in errs { eprintln(f"log: {var}: {e}"); }
+    set_logger(Logger::new().sink(JsonSink::stderr()).filter(f));
+}
+
+/// The installed logger (`Logger::global()`), for child loggers.
+///
+/// ```nabi
+/// let db = log::logger().target("db");
+/// db.info("connected");
+/// ```
+pub fn logger() -> Logger { Logger::global() }

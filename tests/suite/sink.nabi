@@ -1,0 +1,85 @@
+use sup::{Buf, expect};
+use pkg::{JsonSink, Level, Logger, MemorySink, Record, TextSink, kv};
+
+#[test]
+fn text_sink_to_writer() {
+    let b = Buf::new();
+    let l = Logger::new().sink(TextSink::new(b).time(false));
+    l.target("net").warn("down", [kv("tries", 3)]);
+    l.info("up");
+    expect(b.text() == "WARN  net: down tries=3\nINFO  up\n", b.text());
+    expect(b.flushed() == 2, "flushed per line");
+}
+
+#[test]
+fn text_sink_time_and_color() {
+    let b = Buf::new();
+    Logger::new().sink(TextSink::new(b).color(true)).error("x");
+    let t = b.text();
+    expect(t.len() == 24 + 1 + 5 + 11 + 3 && t.contains(" \x1b[1;31mERROR\x1b[0m x\n"), t);
+}
+
+#[test]
+fn json_sink_to_writer() {
+    let b = Buf::new();
+    let l = Logger::new().sink(JsonSink::new(b));
+    l.info("a", [kv("n", 1)]);
+    l.info("b");
+    let lines = b.text().lines().collect::<List<str>>();
+    expect(lines.len() == 2, "two lines");
+    expect(lines[0].starts_with("{\"time\":\"") && lines[0].ends_with("\"level\":\"info\",\"msg\":\"a\",\"n\":1}"), lines[0]);
+}
+
+#[test]
+fn memory_sink() {
+    let m = MemorySink::new();
+    let l = Logger::new().sink(m).level(Level::Trace);
+    for lv in Level::ALL { l.log(lv, lv.as_str()); }
+    expect(m.len() == 5, "all kept");
+    expect(m.lines() == ["ERROR error", "WARN  warn", "INFO  info", "DEBUG debug", "TRACE trace"], "lines");
+    let copy = m;
+    expect(copy.len() == 5, "copies share");
+    let got = m.take();
+    expect(got.len() == 5 && m.is_empty() && copy.is_empty(), "take empties");
+    l.info("x");
+    m.clear();
+    expect(m.is_empty(), "clear");
+}
+
+#[test]
+fn memory_sink_ring() {
+    let m = MemorySink::last(3);
+    let l = Logger::new().sink(m);
+    for i in 0..10 { l.info(f"{i}"); }
+    let msgs: List<str> = [];
+    for r in m.records() { msgs.push(r.message); }
+    expect(msgs == ["7", "8", "9"], "last three");
+}
+
+#[test]
+fn several_sinks_in_order() {
+    let a = MemorySink::new();
+    let b = Buf::new();
+    let l = Logger::new().sink(a).sink(TextSink::new(b).time(false));
+    l.info("both");
+    expect(a.len() == 1 && b.text() == "INFO  both\n", "both got it");
+    l.flush();
+    expect(b.flushed() == 2, "flush reaches the writer");
+}
+
+// A sink of one's own.
+struct Upper { got: core::sync::Mutex<List<str>>; }
+
+impl pkg::Sink for Upper {
+    fn write(self, r: Record) { using g = self.got.lock() { g.get().push(r.message.to_uppercase()); } }
+    fn flush(self) { using g = self.got.lock() { g.get().push("flushed"); } }
+}
+
+#[test]
+fn custom_sink() {
+    let u = Upper { got: core::sync::Mutex::new(List::new()) };
+    let l = Logger::new().sink(u);
+    l.warn("hey");
+    l.flush();
+    using g = u.got.lock() { expect(g.get() == ["HEY", "flushed"], "custom"); }
+}

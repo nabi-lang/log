@@ -1,0 +1,29 @@
+// Threads: wasm32-wasip2 has none.
+
+#[cfg(not(target_family = "wasm"))]
+use sup::expect;
+#[cfg(not(target_family = "wasm"))]
+use pkg::{Logger, MemorySink, kv};
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn many_threads_one_logger() {
+    let m = MemorySink::new();
+    let l = Logger::new().sink(m);
+    let hs: List<std::thread::JoinHandle<()>> = [];
+    for t in 0..8 {
+        let c = l.target(f"t{t}");
+        hs.push(std::thread::spawn([move c] || {
+            for i in 0..250 { c.info("x", [kv("i", i)]); }
+        }));
+    }
+    for h in hs { try! h.join(); }
+    let rs = m.records();
+    expect(rs.len() == 2000, f"all records: {rs.len()}");
+    let per: List<i64> = [0, 0, 0, 0, 0, 0, 0, 0];
+    for r in rs {
+        let n = (try! r.target[1:].parse::<i64>()) as usize;
+        per[n] += 1;
+    }
+    for n in per { expect(n == 250, "per thread"); }
+}

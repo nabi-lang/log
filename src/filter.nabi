@@ -1,0 +1,254 @@
+//! `Filter`: the most verbose level each target logs at, from text such
+//! as `warn,http=debug,db::pool=trace` (the `NABI_LOG` syntax).
+
+use pkg::Level;
+
+/// A directive the filter text could not read.
+///
+/// ```nabi
+/// let e = try? log::Filter::parse("inof");
+/// assert(e == none);
+/// ```
+#[derive(Clone, PartialEq, Debug)]
+pub struct FilterError {
+    /// The directive as written.
+    pub directive: str;
+    pub msg: str;
+}
+
+impl Display for FilterError {
+    fn fmt(self, ref f: Formatter) throws (FmtError) { try f.write_str(self.msg) }
+}
+
+impl Error for FilterError {}
+
+/// Which records pass: a default level, and levels for targets. A
+/// target directive covers the target and those under it (`db` covers
+/// `db` and `db::pool`, not `dbx`); the longest one that covers a
+/// record's target wins. `none` as a level is "off".
+///
+/// ```nabi
+/// use log::{Filter, Level};
+/// let f = try! Filter::parse("warn,db=debug,db::pool=off");
+/// assert(f.enabled(Level::Warn, "http"));
+/// assert(!f.enabled(Level::Info, "http"));
+/// assert(f.enabled(Level::Debug, "db::query"));
+/// assert(!f.enabled(Level::Error, "db::pool::conn"));
+/// ```
+#[derive(Clone, Debug)]
+pub struct Filter {
+    // The default rank, 0 for off.
+    base: u8;
+    // (target, rank), longest target first.
+    dirs: List<(str, u8)>;
+}
+
+impl Filter {
+    /// Every target at `level`; `none` lets nothing through.
+    ///
+    /// ```nabi
+    /// let f = log::Filter::new(log::Level::Info);
+    /// assert(f.enabled(log::Level::Info, "x") && !f.enabled(log::Level::Debug, "x"));
+    /// ```
+    pub fn new(level: Level | none) -> Filter {
+        Filter { base: rank(level), dirs: List::new() }
+    }
+
+    /// `self` with `target` (and the targets under it) at `level`.
+    ///
+    /// ```nabi
+    /// let f = log::Filter::new(none).with("db", log::Level::Trace);
+    /// assert(f.enabled(log::Level::Trace, "db::pool") && !f.enabled(log::Level::Error, "http"));
+    /// ```
+    pub fn with(self, target: str, level: Level | none) -> Filter {
+        let dirs: List<(str, u8)> = List::new();
+        for (t, r) in self.dirs {
+            if t != target { dirs.push((t, r)); }
+        }
+        let at = 0usize;
+        while at < dirs.len() && dirs[at].0.len() >= target.len() { at += 1; }
+        dirs.insert(at, (target, rank(level)));
+        Filter { base: self.base, dirs: dirs }
+    }
+
+    /// Read comma-separated directives: a level (`info`, `off`) sets the
+    /// default, `target=level` sets a target. Names are case-insensitive;
+    /// spaces around them and empty directives are ignored. Empty text
+    /// is `Filter::new(Level::Error)`.
+    ///
+    /// ```nabi
+    /// let f = try! log::Filter::parse("info, http::client=trace");
+    /// assert(f.max() == log::Level::Trace);
+    /// let msg = try { _ = try log::Filter::parse("db=loud"); "" } catch e { e.msg };
+    /// assert(msg.starts_with("`loud` in `db=loud` is not a level"));
+    /// ```
+    pub fn parse(text: str) throws (FilterError) -> Filter {
+        let (f, errs) = Filter::parse_lenient(text);
+        if !errs.is_empty() { throw errs[0]; }
+        f
+    }
+
+    /// `parse` that skips the directives it cannot read and returns
+    /// their errors beside the filter.
+    ///
+    /// ```nabi
+    /// let (f, errs) = log::Filter::parse_lenient("debug,=info");
+    /// assert(f.max() == log::Level::Debug && errs.len() == 1);
+    /// ```
+    pub fn parse_lenient(text: str) -> (Filter, List<FilterError>) {
+        let f = Filter::new(Level::Error);
+        let errs: List<FilterError> = List::new();
+        for raw in text.split(",") {
+            let d = raw.trim();
+            if d.is_empty() { continue; }
+            match d.split_once("=") {
+                (t, l) => {
+                    let target = t.trim();
+                    let name = l.trim();
+                    if target.is_empty() {
+                        errs.push(FilterError { directive: d, msg: f"`{d}` names no target: write `target={name}` (`db={name}`), or `{name}` alone for every target" });
+                        continue;
+                    }
+                    if !valid_target(target) {
+                        errs.push(FilterError { directive: d, msg: f"`{target}` in `{d}` is not a target: targets are names joined by `::` (`db::pool`)" });
+                        continue;
+                    }
+                    match level_of(name) {
+                        r: u8 => { f = f.with(target, Level::of_rank(r)); },
+                        none => errs.push(FilterError { directive: d, msg: f"`{name}` in `{d}` is not a level; write {LEVELS}{hint(name)}" }),
+                    }
+                },
+                none => match level_of(d) {
+                    r: u8 => { f.base = r; },
+                    none => {
+                        let help = if valid_target(d) && hint(d).is_empty() { f" (or `{d}=trace` to log everything from target `{d}`)" } else { "" };
+                        errs.push(FilterError { directive: d, msg: f"`{d}` is not a level; write {LEVELS}{hint(d)}, or `target=level` (`db=debug`){help}" });
+                    },
+                },
+            }
+        }
+        (f, errs)
+    }
+
+    /// Whether a record at `level` from `target` passes.
+    ///
+    /// ```nabi
+    /// assert(log::Filter::new(log::Level::Warn).enabled(log::Level::Error, ""));
+    /// ```
+    pub fn enabled(self, level: Level, target: str) -> bool {
+        level.rank() <= self.rank_for(target)
+    }
+
+    /// The most verbose level `target` logs at; `none` when it is off.
+    ///
+    /// ```nabi
+    /// let f = try! log::Filter::parse("info,db=off");
+    /// assert(f.level_for("db::x") == none && f.level_for("http") == log::Level::Info);
+    /// ```
+    pub fn level_for(self, target: str) -> Level | none { Level::of_rank(self.rank_for(target)) }
+
+    /// The most verbose level any target logs at; `none` when every one
+    /// is off. Calls above it can return at once.
+    ///
+    /// ```nabi
+    /// assert(log::Filter::new(none).max() == none);
+    /// ```
+    pub fn max(self) -> Level | none { Level::of_rank(self.max_rank()) }
+
+    pub(pkg) fn max_rank(self) -> u8 {
+        let m = self.base;
+        for (_, r) in self.dirs {
+            if r > m { m = r; }
+        }
+        m
+    }
+
+    pub(pkg) fn rank_for(self, target: str) -> u8 {
+        for (t, r) in self.dirs {
+            if covers(t, target) { return r; }
+        }
+        self.base
+    }
+}
+
+impl Display for Filter {
+    /// The filter as text `parse` reads back.
+    fn fmt(self, ref f: Formatter) throws (FmtError) {
+        let parts: List<str> = [name(self.base)];
+        let i = self.dirs.len();
+        // Shortest first, as people write them.
+        while i > 0 {
+            i -= 1;
+            parts.push(f"{self.dirs[i].0}={name(self.dirs[i].1)}");
+        }
+        try f.write_str(parts.join(","))
+    }
+}
+
+const LEVELS: str = "one of off, error, warn, info, debug, trace";
+
+fn rank(l: Level | none) -> u8 {
+    match l {
+        x: Level => x.rank(),
+        none => 0u8,
+    }
+}
+
+fn name(r: u8) -> str {
+    match Level::of_rank(r) {
+        l: Level => l.as_str(),
+        none => "off",
+    }
+}
+
+fn level_of(s: str) -> u8 | none {
+    if s.eq_ignore_case("off") || s.eq_ignore_case("none") { return 0u8; }
+    match Level::from_str(s) {
+        l: Level => l.rank(),
+        none => none,
+    }
+}
+
+/// ` (did you mean `x`?)` for a near miss of a level name.
+fn hint(s: str) -> str {
+    let w = s.to_lowercase();
+    for n in ["off", "error", "warn", "info", "debug", "trace"] {
+        if close(w, n) { return f" (did you mean `{n}`?)"; }
+    }
+    ""
+}
+
+/// Within one edit, or one swap of neighbors.
+fn close(a: str, b: str) -> bool {
+    let x = a.chars().collect::<List<char>>();
+    let y = b.chars().collect::<List<char>>();
+    if x.len() == y.len() {
+        let diff: List<usize> = List::new();
+        for i in 0..x.len() {
+            if x[i] != y[i] { diff.push(i); }
+        }
+        return diff.len() <= 1 || (diff.len() == 2 && diff[1] == diff[0] + 1 && x[diff[0]] == y[diff[1]] && x[diff[1]] == y[diff[0]]);
+    }
+    let (s, l) = if x.len() < y.len() { (x, y) } else { (y, x) };
+    if l.len() - s.len() != 1 { return false; }
+    let i = 0usize;
+    while i < s.len() && s[i] == l[i] { i += 1; }
+    while i < s.len() && s[i] == l[i + 1] { i += 1; }
+    i == s.len()
+}
+
+fn valid_target(t: str) -> bool {
+    for part in t.split("::") {
+        if part.is_empty() { return false; }
+        for c in part.chars() {
+            if !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.') { return false; }
+        }
+    }
+    true
+}
+
+/// `dir` is `target` or a `::` ancestor of it.
+fn covers(dir: str, target: str) -> bool {
+    if !target.starts_with(dir) { return false; }
+    target.len() == dir.len() || target[dir.len():].starts_with("::")
+}

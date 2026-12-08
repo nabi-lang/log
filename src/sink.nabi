@@ -1,0 +1,310 @@
+//! `Sink`: where records go. `TextSink` (lines for people), `JsonSink`
+//! (JSON lines for machines), both over any `Write`, and `MemorySink`
+//! (kept in memory, for tests).
+
+use pkg::Record;
+use core::convert::AsBytes;
+use core::io::{IoError, stderr, stdout};
+use core::sync::Mutex;
+use std::env;
+
+/// A destination for records. `write` is called with the logger's lock
+/// held, one record at a time; it must not log. A sink cannot fail:
+/// one that loses a record (a closed pipe) drops it.
+///
+/// ```nabi
+/// use core::sync::Mutex;
+///
+/// // Counts the records it gets.
+/// struct Count { n: Mutex<i64>; }
+/// impl log::Sink for Count {
+///     fn write(self, r: log::Record) { using g = self.n.lock() { g.set(g.get() + 1); } }
+/// }
+///
+/// let c = Count { n: Mutex::new(0) };
+/// let l = log::Logger::new().sink(c);
+/// l.info("one");
+/// assert(c.n.with(|n| n) == 1);
+/// ```
+pub trait Sink: Send + Sync {
+    fn write(self, r: Record);
+
+    /// Push out what the sink buffers. The default does nothing.
+    fn flush(self) {}
+}
+
+/// Records as text lines (`Record::to_text`) to a `Write`.
+///
+/// ```nabi norun
+/// let l = log::Logger::new().sink(log::TextSink::stderr());
+/// l.info("ready", [log::kv("port", 8080)]);
+/// ```
+pub struct TextSink<W: Write + Send> {
+    out: Mutex<W>;
+    color: bool;
+    time: bool;
+}
+
+impl TextSink<Console> {
+    /// Lines to standard error, colored when it is a terminal and
+    /// `NO_COLOR` is unset or empty.
+    ///
+    /// ```nabi
+    /// let s = log::TextSink::stderr().color(false);
+    /// ```
+    pub fn stderr() -> TextSink<Console> {
+        let w = stderr();
+        TextSink { out: Mutex::new(Console { fd: 2 }), color: w.is_terminal() && no_color_unset(), time: true }
+    }
+
+    /// Lines to standard output, colored as `stderr` decides for its
+    /// stream.
+    ///
+    /// ```nabi
+    /// let s = log::TextSink::stdout().time(false);
+    /// ```
+    pub fn stdout() -> TextSink<Console> {
+        let w = stdout();
+        TextSink { out: Mutex::new(Console { fd: 1 }), color: w.is_terminal() && no_color_unset(), time: true }
+    }
+}
+
+impl<W: Write + Send> TextSink<W> {
+    /// Lines to `w`, without color. Each line is written and flushed
+    /// as it comes: wrap a file in a `BufWriter` and call
+    /// `Logger::flush` for fewer writes.
+    ///
+    /// ```nabi norun
+    /// let f = try! std::fs::create("app.log");
+    /// let l = log::Logger::new().sink(log::TextSink::new(f));
+    /// ```
+    pub fn new(w: W) -> TextSink<W> { TextSink { out: Mutex::new(w), color: false, time: true } }
+
+    /// `self` with ANSI colors on or off.
+    ///
+    /// ```nabi
+    /// let s = log::TextSink::stderr().color(true);
+    /// ```
+    pub fn color(self, on: bool) -> TextSink<W> { TextSink { out: self.out, color: on, time: self.time } }
+
+    /// `self` with or without the timestamp.
+    ///
+    /// ```nabi
+    /// let s = log::TextSink::stderr().time(false);
+    /// ```
+    pub fn time(self, on: bool) -> TextSink<W> { TextSink { out: self.out, color: self.color, time: on } }
+}
+
+impl<W: Write + Send> Sink for TextSink<W> {
+    fn write(self, r: Record) { put(self.out, r.to_text(self.time, self.color) + "\n"); }
+
+    fn flush(self) { flush(self.out); }
+}
+
+/// Records as JSON lines (`Record::to_json`) to a `Write`.
+///
+/// ```nabi norun
+/// let l = log::Logger::new().sink(log::JsonSink::stdout());
+/// l.warn("slow", [log::kv("ms", 950)]);
+/// ```
+pub struct JsonSink<W: Write + Send> {
+    out: Mutex<W>;
+}
+
+impl JsonSink<Console> {
+    /// JSON lines to standard error.
+    ///
+    /// ```nabi
+    /// let s = log::JsonSink::stderr();
+    /// ```
+    pub fn stderr() -> JsonSink<Console> { JsonSink { out: Mutex::new(Console { fd: 2 }) } }
+
+    /// JSON lines to standard output.
+    ///
+    /// ```nabi
+    /// let s = log::JsonSink::stdout();
+    /// ```
+    pub fn stdout() -> JsonSink<Console> { JsonSink { out: Mutex::new(Console { fd: 1 }) } }
+}
+
+impl<W: Write + Send> JsonSink<W> {
+    /// JSON lines to `w`, each written and flushed as it comes.
+    ///
+    /// ```nabi norun
+    /// let f = try! std::fs::create("app.jsonl");
+    /// let l = log::Logger::new().sink(log::JsonSink::new(f));
+    /// ```
+    pub fn new(w: W) -> JsonSink<W> { JsonSink { out: Mutex::new(w) } }
+}
+
+impl<W: Write + Send> Sink for JsonSink<W> {
+    fn write(self, r: Record) { put(self.out, r.to_json() + "\n"); }
+
+    fn flush(self) { flush(self.out); }
+}
+
+/// Standard output (`fd` 1) or standard error (2) as a `Write`, for
+/// the console sinks.
+///
+/// ```nabi
+/// let s: log::TextSink<log::Console> = log::TextSink::stderr();
+/// ```
+pub struct Console {
+    fd: i32;
+}
+
+impl Write for Console {
+    fn write<B: AsBytes>(ref self, buf: B) throws (IoError) -> usize {
+        if self.fd == 1 {
+            let o = stdout();
+            try o.write(buf)
+        } else {
+            let e = stderr();
+            try e.write(buf)
+        }
+    }
+
+    fn flush(ref self) throws (IoError) {
+        if self.fd == 1 {
+            let o = stdout();
+            try o.flush();
+        } else {
+            let e = stderr();
+            try e.flush();
+        }
+    }
+}
+
+/// Records kept in memory, for tests and for showing recent events.
+/// Copies of a `MemorySink` share the records.
+///
+/// ```nabi
+/// let m = log::MemorySink::new();
+/// let l = log::Logger::new().sink(m);
+/// l.info("hello", [log::kv("n", 1)]);
+/// assert(m.len() == 1 && m.records()[0].message == "hello");
+/// ```
+pub struct MemorySink {
+    recs: Mutex<List<Record>>;
+    // At most this many records; 0 for no limit.
+    cap: usize;
+}
+
+impl MemorySink {
+    /// A sink that keeps every record.
+    ///
+    /// ```nabi
+    /// assert(log::MemorySink::new().is_empty());
+    /// ```
+    pub fn new() -> MemorySink { MemorySink { recs: Mutex::new(List::new()), cap: 0 } }
+
+    /// A sink that keeps the last `n` records (`n` > 0).
+    ///
+    /// ```nabi
+    /// let m = log::MemorySink::last(2);
+    /// let l = log::Logger::new().sink(m);
+    /// for i in 0..5 { l.info(f"{i}"); }
+    /// assert(m.records().iter().map(|r| r.message).collect::<List<str>>() == ["3", "4"]);
+    /// ```
+    pub fn last(n: usize) -> MemorySink {
+        if n == 0 { panic("MemorySink::last(0) keeps nothing; write MemorySink::new() to keep every record"); }
+        MemorySink { recs: Mutex::new(List::new()), cap: n }
+    }
+
+    /// A copy of the records, oldest first.
+    ///
+    /// ```nabi
+    /// assert(log::MemorySink::new().records().is_empty());
+    /// ```
+    pub fn records(self) -> List<Record> {
+        using g = self.recs.lock() { g.get_clone() }
+    }
+
+    /// The records, oldest first, leaving the sink empty.
+    ///
+    /// ```nabi
+    /// let m = log::MemorySink::new();
+    /// log::Logger::new().sink(m).warn("x");
+    /// assert(m.take().len() == 1 && m.is_empty());
+    /// ```
+    pub fn take(self) -> List<Record> {
+        using g = self.recs.lock() {
+            let out = g.get_clone();
+            g.set(List::new());
+            out
+        }
+    }
+
+    /// The records as `Record::to_text` lines without timestamps.
+    ///
+    /// ```nabi
+    /// let m = log::MemorySink::new();
+    /// log::Logger::new().sink(m).target("db").error("down", [log::kv("tries", 3)]);
+    /// assert(m.lines() == ["ERROR db: down tries=3"]);
+    /// ```
+    pub fn lines(self) -> List<str> {
+        self.records().iter().map(|r| r.to_text(false, false)).collect::<List<str>>()
+    }
+
+    /// The number of records held.
+    ///
+    /// ```nabi
+    /// assert(log::MemorySink::new().len() == 0);
+    /// ```
+    pub fn len(self) -> usize {
+        using g = self.recs.lock() { g.get().len() }
+    }
+
+    /// Whether no record is held.
+    ///
+    /// ```nabi
+    /// assert(log::MemorySink::new().is_empty());
+    /// ```
+    pub fn is_empty(self) -> bool { self.len() == 0 }
+
+    /// Drop every record.
+    ///
+    /// ```nabi
+    /// let m = log::MemorySink::new();
+    /// log::Logger::new().sink(m).info("x");
+    /// m.clear();
+    /// assert(m.is_empty());
+    /// ```
+    pub fn clear(self) {
+        using g = self.recs.lock() { g.get().clear(); }
+    }
+}
+
+impl Sink for MemorySink {
+    fn write(self, r: Record) {
+        using g = self.recs.lock() {
+            let l = g.get();
+            if self.cap > 0 && l.len() == self.cap { _ = l.remove(0); }
+            l.push(r);
+        }
+    }
+}
+
+fn no_color_unset() -> bool {
+    match env::var_os("NO_COLOR") {
+        v: env::RawStr => v.as_bytes().is_empty(),
+        none => true,
+    }
+}
+
+fn put<W: Write + Send>(m: Mutex<W>, line: str) {
+    using g = m.lock() {
+        let w = g.get();
+        _ = try? w.write_all(line);
+        _ = try? w.flush();
+        g.set(w);
+    }
+}
+
+fn flush<W: Write + Send>(m: Mutex<W>) {
+    using g = m.lock() {
+        let w = g.get();
+        _ = try? w.flush();
+        g.set(w);
+    }
+}

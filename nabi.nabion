@@ -1,0 +1,12 @@
+Package {
+    name: "log",
+    version: "0.1.0",
+    nabi_version: "0.1.13",
+    toolchain: "0.1",
+    description: "Leveled, structured logging: key-value fields, pluggable sinks (text, JSON lines, any writer, memory), child loggers and an env filter",
+    license: "MIT OR Apache-2.0",
+    repository: "https://github.com/nabi-lang/log",
+    keywords: ["log", "logging", "structured", "tracing", "diagnostics"],
+    categories: ["development-tools", "debugging"],
+    deps: {},
+}

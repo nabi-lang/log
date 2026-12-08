@@ -1,0 +1,460 @@
+//! `Logger`: sinks and a filter, shared by its child loggers, which add
+//! a target and fixed fields. One logger can be installed as the
+//! program's (`set_logger`), which the module's functions use.
+
+use pkg::{Field, Filter, Level, Record, Sink, ToValue, kv};
+use core::sync::{Atomic, LoadOrdering, Mutex};
+
+/// A logger: where records go (its sinks), which pass (its filter),
+/// and what each carries (a target and fixed fields). Copies and child
+/// loggers (`target`, `with`) share the sinks and the filter. To log
+/// from another thread, move a copy in (`[move l] || ..`): the copy
+/// still sends to the same sinks.
+///
+/// ```nabi
+/// let m = log::MemorySink::new();
+/// let app = log::Logger::new().sink(m).level(log::Level::Debug);
+/// let db = app.target("db").with("conn", 7);
+/// db.debug("query", [log::kv("ms", 3)]);
+/// app.trace("hidden");
+/// assert(m.lines() == ["DEBUG db: query conn=7 ms=3"]);
+/// ```
+pub struct Logger {
+    home: Home;
+    target: str;
+    fields: List<Field>;
+}
+
+enum Home {
+    // The installed logger, looked up on each call.
+    Global,
+    Own(Shared),
+}
+
+struct Shared {
+    core: Mutex<Core>;
+    // The filter's max rank, read without the lock.
+    max: Atomic<u8>;
+    // Installed with `set_logger`: `max` changes go to `MAX` too.
+    installed: Atomic<bool>;
+}
+
+struct Core {
+    sinks: List<any Sink>;
+    filter: Filter;
+}
+
+/// The installed logger, and its filter's max rank (0: none installed,
+/// or everything off).
+static GLOBAL: Mutex<Logger | none> = Mutex::new(none);
+static MAX: Atomic<u8> = Atomic::new(0u8);
+
+impl Clone for Logger {
+    fn clone(self) -> Logger { Logger { home: self.home, target: self.target, fields: self.fields.clone() } }
+}
+
+impl Logger {
+    /// A logger with no sinks, at `Level::Info` for every target.
+    ///
+    /// ```nabi
+    /// let l = log::Logger::new();
+    /// assert(l.enabled(log::Level::Info) && !l.enabled(log::Level::Debug));
+    /// ```
+    pub fn new() -> Logger {
+        let f = Filter::new(Level::Info);
+        let m = f.max_rank();
+        let sh = Shared {
+            core: Mutex::new(Core { sinks: List::new(), filter: f }),
+            max: Atomic::new(m),
+            installed: Atomic::new(false),
+        };
+        Logger { home: Home::Own(sh), target: "", fields: List::new() }
+    }
+
+    /// The installed logger, as a logger of its own: records sent
+    /// through it go to whatever `set_logger` installed at the time,
+    /// and nowhere when nothing is.
+    ///
+    /// ```nabi
+    /// let db = log::Logger::global().target("db");
+    /// db.info("ready");
+    /// ```
+    pub fn global() -> Logger { Logger { home: Home::Global, target: "", fields: List::new() } }
+
+    /// `self` with sink `s` added. Every copy and child logger sends to
+    /// it too.
+    ///
+    /// ```nabi
+    /// let m = log::MemorySink::new();
+    /// let l = log::Logger::new().sink(m);
+    /// l.info("x");
+    /// assert(m.len() == 1);
+    /// ```
+    pub fn sink<S: Sink>(self, s: S) -> Logger {
+        self.add_sink(s);
+        self
+    }
+
+    /// Add sink `s` to a logger in use: `sink` without the result.
+    ///
+    /// ```nabi
+    /// let l = log::Logger::new();
+    /// l.add_sink(log::MemorySink::new());
+    /// ```
+    pub fn add_sink<S: Sink>(self, s: S) {
+        let sh = self.shared() ?? panic(GLOBAL_NONE);
+        using g = sh.core.lock() { g.get().sinks.push(s); }
+    }
+
+    /// `self` with `f` as the filter, for every copy and child logger.
+    ///
+    /// ```nabi
+    /// let l = log::Logger::new().filter(try! log::Filter::parse("warn,db=trace"));
+    /// assert(l.target("db").enabled(log::Level::Trace) && !l.enabled(log::Level::Info));
+    /// ```
+    pub fn filter(self, f: Filter) -> Logger {
+        self.set_filter(f);
+        self
+    }
+
+    /// Change the filter of a logger in use, for every copy and child
+    /// logger: `filter` without the result.
+    ///
+    /// ```nabi
+    /// let l = log::Logger::new();
+    /// l.set_filter(try! log::Filter::parse("debug"));
+    /// assert(l.enabled(log::Level::Debug));
+    /// ```
+    pub fn set_filter(self, f: Filter) {
+        let sh = self.shared() ?? panic(GLOBAL_NONE);
+        let m = f.max_rank();
+        using g = sh.core.lock() {
+            let c = g.get();
+            c.filter = f;
+            g.set(c);
+        }
+        sh.max.store(m);
+        if sh.installed.load() { MAX.store(m); }
+    }
+
+    /// `self` with every target at `level` (`none`: off).
+    ///
+    /// ```nabi
+    /// let l = log::Logger::new().level(log::Level::Error);
+    /// assert(!l.enabled(log::Level::Warn));
+    /// ```
+    pub fn level(self, level: Level | none) -> Logger { self.filter(Filter::new(level)) }
+
+    /// Set every target of a logger in use to `level`: `level` without
+    /// the result.
+    ///
+    /// ```nabi
+    /// let l = log::Logger::new();
+    /// l.set_level(log::Level::Trace);
+    /// assert(l.enabled(log::Level::Trace));
+    /// ```
+    pub fn set_level(self, level: Level | none) { self.set_filter(Filter::new(level)); }
+
+    /// A child logger whose records have target `t` under this
+    /// logger's (`app` and `db` give `app::db`).
+    ///
+    /// ```nabi
+    /// let m = log::MemorySink::new();
+    /// log::Logger::new().sink(m).target("app").target("db").info("x");
+    /// assert(m.records()[0].target == "app::db");
+    /// ```
+    pub fn target(self, t: str) -> Logger {
+        Logger { home: self.home, target: join(self.target, t), fields: self.fields.clone() }
+    }
+
+    /// A child logger whose records carry `key` = `value` before the
+    /// call's own fields.
+    ///
+    /// ```nabi
+    /// let m = log::MemorySink::new();
+    /// let req = log::Logger::new().sink(m).with("req", 42);
+    /// req.info("start");
+    /// assert(m.records()[0].field("req") == log::Value::Int(42));
+    /// ```
+    pub fn with<T: ToValue>(self, key: str, value: T) -> Logger {
+        let fs = self.fields.clone();
+        fs.push(kv(key, value));
+        Logger { home: self.home, target: self.target, fields: fs }
+    }
+
+    /// The child logger's target (empty for none).
+    ///
+    /// ```nabi
+    /// assert(log::Logger::new().target("db").target_name() == "db");
+    /// ```
+    pub fn target_name(self) -> str { self.target }
+
+    /// Whether a record at `level` from this logger's target passes the
+    /// filter. Use it before work that only a record needs.
+    ///
+    /// ```nabi
+    /// let l = log::Logger::new();
+    /// if l.enabled(log::Level::Debug) { l.debug(f"{expensive()}"); }
+    /// fn expensive() -> i64 { 42 }
+    /// ```
+    pub fn enabled(self, level: Level) -> bool {
+        match self.home {
+            Home::Own(sh) => {
+                if level.rank() > sh.max.load(LoadOrdering::Relaxed) { return false; }
+                using g = sh.core.lock() { g.get().filter.enabled(level, self.target) }
+            },
+            Home::Global => {
+                if level.rank() > MAX.load(LoadOrdering::Relaxed) { return false; }
+                using g = GLOBAL.lock() {
+                    match g.get() {
+                        x: Logger => x.target(self.target).enabled(level),
+                        none => false,
+                    }
+                }
+            },
+        }
+    }
+
+    /// Send a record at `level` with `msg` and `fields` (after the
+    /// logger's fixed fields), if the filter passes it.
+    ///
+    /// ```nabi
+    /// let m = log::MemorySink::new();
+    /// log::Logger::new().sink(m).log(log::Level::Warn, "disk", [log::kv("free", 0.5)]);
+    /// assert(m.lines() == ["WARN  disk free=0.5"]);
+    /// ```
+    pub fn log(self, level: Level, msg: str, fields: List<Field> = []) {
+        match self.home {
+            Home::Own(sh) => {
+                if level.rank() > sh.max.load(LoadOrdering::Relaxed) { return; }
+                using g = sh.core.lock() {
+                    let c = g.get();
+                    if !c.filter.enabled(level, self.target) { return; }
+                    let all = if self.fields.is_empty() { fields } else { self.fields + fields };
+                    let r = Record::new(level, self.target, msg, all);
+                    for s in c.sinks { s.write(r.clone()); }
+                }
+            },
+            Home::Global => {
+                if level.rank() > MAX.load(LoadOrdering::Relaxed) { return; }
+                using g = GLOBAL.lock() {
+                    if let x: Logger = g.get() {
+                        let all = if self.fields.is_empty() { fields } else { self.fields + fields };
+                        x.target(self.target).log(level, msg, all);
+                    }
+                }
+            },
+        }
+    }
+
+    /// `log` with the message made by `f`, called only when the record
+    /// passes the filter. `f` may log.
+    ///
+    /// ```nabi
+    /// let calls = [0];
+    /// let l = log::Logger::new();
+    /// l.lazy(log::Level::Trace, || { calls[0] += 1; "costly" });
+    /// assert(calls[0] == 0);
+    /// ```
+    pub fn lazy(self, level: Level, f: fn() -> str, fields: List<Field> = []) {
+        if !self.enabled(level) { return; }
+        self.log(level, f(), fields);
+    }
+
+    /// `log` at `Level::Error`.
+    ///
+    /// ```nabi
+    /// log::Logger::new().error("cannot open", [log::kv("path", "a.txt")]);
+    /// ```
+    pub fn error(self, msg: str, fields: List<Field> = []) { self.log(Level::Error, msg, fields); }
+
+    /// `log` at `Level::Warn`.
+    ///
+    /// ```nabi
+    /// log::Logger::new().warn("retrying");
+    /// ```
+    pub fn warn(self, msg: str, fields: List<Field> = []) { self.log(Level::Warn, msg, fields); }
+
+    /// `log` at `Level::Info`.
+    ///
+    /// ```nabi
+    /// log::Logger::new().info("listening", [log::kv("port", 8080)]);
+    /// ```
+    pub fn info(self, msg: str, fields: List<Field> = []) { self.log(Level::Info, msg, fields); }
+
+    /// `log` at `Level::Debug`.
+    ///
+    /// ```nabi
+    /// log::Logger::new().debug("cache miss");
+    /// ```
+    pub fn debug(self, msg: str, fields: List<Field> = []) { self.log(Level::Debug, msg, fields); }
+
+    /// `log` at `Level::Trace`.
+    ///
+    /// ```nabi
+    /// log::Logger::new().trace("enter");
+    /// ```
+    pub fn trace(self, msg: str, fields: List<Field> = []) { self.log(Level::Trace, msg, fields); }
+
+    /// Flush every sink.
+    ///
+    /// ```nabi
+    /// log::Logger::new().flush();
+    /// ```
+    pub fn flush(self) {
+        match self.home {
+            Home::Own(sh) => {
+                using g = sh.core.lock() {
+                    for s in g.get().sinks { s.flush(); }
+                }
+            },
+            Home::Global => {
+                using g = GLOBAL.lock() {
+                    if let x: Logger = g.get() { x.flush(); }
+                }
+            },
+        }
+    }
+
+    /// The shared state, the installed logger's for `global()`; `none`
+    /// when nothing is installed.
+    fn shared(self) -> Shared | none {
+        match self.home {
+            Home::Own(sh) => sh,
+            Home::Global => {
+                using g = GLOBAL.lock() {
+                    match g.get() {
+                        x: Logger => x.shared(),
+                        none => none,
+                    }
+                }
+            },
+        }
+    }
+}
+
+const GLOBAL_NONE: str = "no logger is installed: call log::init() or log::set_logger(..) first";
+
+fn join(a: str, b: str) -> str {
+    if a.is_empty() { b } else if b.is_empty() { a } else { a + "::" + b }
+}
+
+/// Install `l` as the program's logger, which `log::info(..)` and the
+/// other functions use. The one before it is flushed and replaced. `l`'s
+/// target and fields go on every record.
+///
+/// ```nabi
+/// let m = log::MemorySink::new();
+/// log::set_logger(log::Logger::new().sink(m));
+/// log::info("up");
+/// assert(m.lines() == ["INFO  up"]);
+/// ```
+pub fn set_logger(l: Logger) {
+    let sh = match l.home {
+        Home::Own(sh) => sh,
+        Home::Global => panic("set_logger takes a logger made with Logger::new(), not Logger::global()"),
+    };
+    let old = using g = GLOBAL.lock() {
+        let prev = g.get_clone();
+        g.set(l);
+        prev
+    };
+    if let p: Logger = old {
+        if let psh: Shared = p.shared() { psh.installed.store(false); }
+        p.flush();
+    }
+    sh.installed.store(true);
+    MAX.store(sh.max.load());
+}
+
+/// Remove the installed logger, flushing it; later records go nowhere.
+///
+/// ```nabi
+/// log::reset();
+/// assert(!log::enabled(log::Level::Error));
+/// ```
+pub fn reset() {
+    MAX.store(0u8);
+    let old = using g = GLOBAL.lock() {
+        let prev = g.get_clone();
+        g.set(none);
+        prev
+    };
+    if let p: Logger = old {
+        if let psh: Shared = p.shared() { psh.installed.store(false); }
+        p.flush();
+    }
+}
+
+/// Whether the installed logger passes a record at `level` from
+/// `target`; `false` when nothing is installed.
+///
+/// ```nabi
+/// if log::enabled(log::Level::Debug, "db") { log::debug("state", [log::kv("rows", 9)]); }
+/// ```
+pub fn enabled(level: Level, target: str = "") -> bool {
+    if level.rank() > MAX.load(LoadOrdering::Relaxed) { return false; }
+    Logger::global().target(target).enabled(level)
+}
+
+/// The installed logger's `log`.
+///
+/// ```nabi
+/// log::log(log::Level::Info, "tick");
+/// ```
+pub fn log(level: Level, msg: str, fields: List<Field> = []) {
+    if level.rank() > MAX.load(LoadOrdering::Relaxed) { return; }
+    Logger::global().log(level, msg, fields);
+}
+
+/// The installed logger's `lazy`.
+///
+/// ```nabi
+/// log::lazy(log::Level::Debug, || f"{[1, 2, 3]:?}");
+/// ```
+pub fn lazy(level: Level, f: fn() -> str, fields: List<Field> = []) {
+    if level.rank() > MAX.load(LoadOrdering::Relaxed) { return; }
+    Logger::global().lazy(level, f, fields);
+}
+
+/// `log` at `Level::Error` to the installed logger.
+///
+/// ```nabi
+/// log::error("cannot bind", [log::kv("port", 80)]);
+/// ```
+pub fn error(msg: str, fields: List<Field> = []) { log(Level::Error, msg, fields); }
+
+/// `log` at `Level::Warn` to the installed logger.
+///
+/// ```nabi
+/// log::warn("slow request", [log::kv("ms", 950)]);
+/// ```
+pub fn warn(msg: str, fields: List<Field> = []) { log(Level::Warn, msg, fields); }
+
+/// `log` at `Level::Info` to the installed logger.
+///
+/// ```nabi
+/// log::info("listening", [log::kv("port", 8080)]);
+/// ```
+pub fn info(msg: str, fields: List<Field> = []) { log(Level::Info, msg, fields); }
+
+/// `log` at `Level::Debug` to the installed logger.
+///
+/// ```nabi
+/// log::debug("cache miss", [log::kv("key", "user:7")]);
+/// ```
+pub fn debug(msg: str, fields: List<Field> = []) { log(Level::Debug, msg, fields); }
+
+/// `log` at `Level::Trace` to the installed logger.
+///
+/// ```nabi
+/// log::trace("enter");
+/// ```
+pub fn trace(msg: str, fields: List<Field> = []) { log(Level::Trace, msg, fields); }
+
+/// Flush the installed logger's sinks.
+///
+/// ```nabi
+/// log::flush();
+/// ```
+pub fn flush() { Logger::global().flush(); }

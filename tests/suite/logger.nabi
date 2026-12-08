@@ -1,0 +1,79 @@
+use sup::expect;
+use pkg::{Filter, Level, Logger, MemorySink, Value, kv};
+
+#[test]
+fn default_level_is_info() {
+    let m = MemorySink::new();
+    let l = Logger::new().sink(m);
+    l.debug("no");
+    l.trace("no");
+    l.info("yes");
+    l.error("yes");
+    expect(m.len() == 2, "info and up");
+}
+
+#[test]
+fn children_share_sinks_and_filter() {
+    let m = MemorySink::new();
+    let root = Logger::new().sink(m);
+    let db = root.target("db").with("conn", 1);
+    let q = db.target("query").with("sql", "select 1");
+    q.info("run", [kv("ms", 2)]);
+    root.set_filter(try! Filter::parse("info,db::query=off"));
+    q.error("hidden");
+    db.info("shown");
+    let rs = m.records();
+    expect(rs.len() == 2, "filtered child");
+    expect(rs[0].target == "db::query" && rs[0].fields.len() == 3, "target and fields");
+    expect(rs[0].fields[0].key == "conn" && rs[0].fields[1].key == "sql" && rs[0].fields[2].key == "ms", "field order");
+    expect(rs[1].target == "db" && rs[1].field("conn") == Value::Int(1) && rs[1].field("sql") == none, "parent unchanged");
+    expect(q.target_name() == "db::query" && root.target_name() == "", "names");
+}
+
+#[test]
+fn with_does_not_touch_the_parent() {
+    let m = MemorySink::new();
+    let a = Logger::new().sink(m).with("x", 1);
+    let b = a.with("y", 2);
+    let c = a.with("z", 3);
+    a.info("a");
+    b.info("b");
+    c.info("c");
+    let ls = m.lines();
+    expect(ls == ["INFO  a x=1", "INFO  b x=1 y=2", "INFO  c x=1 z=3"], f"{ls:?}");
+}
+
+#[test]
+fn enabled_and_levels() {
+    let l = Logger::new().level(Level::Warn);
+    expect(l.enabled(Level::Error) && l.enabled(Level::Warn) && !l.enabled(Level::Info), "warn");
+    l.set_level(none);
+    expect(!l.enabled(Level::Error), "off");
+    let f = Logger::new().filter(try! Filter::parse("off,db=debug"));
+    expect(!f.enabled(Level::Error) && f.target("db").enabled(Level::Debug) && !f.target("db").enabled(Level::Trace), "per target");
+}
+
+#[test]
+fn lazy_runs_only_when_enabled() {
+    let m = MemorySink::new();
+    let l = Logger::new().sink(m);
+    let calls = [0];
+    l.lazy(Level::Debug, || { calls[0] += 1; "no" });
+    l.lazy(Level::Info, || { calls[0] += 1; "yes" }, [kv("k", 1)]);
+    expect(calls[0] == 1 && m.lines() == ["INFO  yes k=1"], "lazy");
+}
+
+#[test]
+fn lazy_may_log() {
+    let m = MemorySink::new();
+    let l = Logger::new().sink(m);
+    l.lazy(Level::Info, || { l.info("inner"); "outer" });
+    expect(m.lines() == ["INFO  inner", "INFO  outer"], "no deadlock");
+}
+
+#[test]
+fn no_sinks_is_fine() {
+    let l = Logger::new().level(Level::Trace);
+    l.trace("nowhere");
+    l.flush();
+}

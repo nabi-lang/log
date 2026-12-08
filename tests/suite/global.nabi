@@ -1,0 +1,62 @@
+// One test: the installed logger is process-wide, and tests run at once.
+
+use sup::expect;
+use pkg::{Filter, Level, Logger, MemorySink, kv};
+
+#[test]
+fn installed_logger() {
+    pkg::reset();
+    expect(!pkg::enabled(Level::Error), "nothing installed");
+    pkg::error("dropped");
+    pkg::flush();
+    let g = Logger::global().target("early");
+    g.error("dropped too");
+    expect(!g.enabled(Level::Error), "global view without a logger");
+
+    let m = MemorySink::new();
+    let base = Logger::new().sink(m).filter(try! Filter::parse("warn,db=debug"));
+    pkg::set_logger(base.with("app", "demo"));
+    pkg::info("filtered");
+    pkg::warn("w", [kv("n", 1)]);
+    pkg::logger().target("db").debug("d");
+    pkg::log(Level::Error, "e");
+    expect(pkg::enabled(Level::Warn) && !pkg::enabled(Level::Info) && pkg::enabled(Level::Debug, "db::x"), "enabled");
+    let calls = [0];
+    pkg::lazy(Level::Trace, || { calls[0] += 1; "x" });
+    expect(calls[0] == 0, "lazy skipped");
+    expect(m.lines() == ["WARN  w app=demo n=1", "DEBUG db: d app=demo", "ERROR e app=demo"], f"{m.lines():?}");
+
+    // A filter change on the installed logger reaches the fast path.
+    m.clear();
+    base.set_level(Level::Trace);
+    pkg::trace("now shown");
+    expect(m.lines() == ["TRACE now shown app=demo"], "filter change");
+    base.set_level(Level::Error);
+    pkg::warn("hidden");
+    expect(m.len() == 1, "lowered");
+
+    // A sink added through the global view lands on the installed one.
+    let m2 = MemorySink::new();
+    Logger::global().add_sink(m2);
+    pkg::error("to both");
+    expect(m.len() == 2 && m2.len() == 1, "sink through global");
+
+    // Replacing: the old one is no longer installed.
+    let n = MemorySink::new();
+    pkg::set_logger(Logger::new().sink(n).level(Level::Debug));
+    base.set_level(Level::Trace);
+    pkg::trace("not at debug");
+    pkg::debug("new");
+    expect(n.lines() == ["DEBUG new"] && m.len() == 2, "replaced");
+
+    // init_from_env reads the variable; bad directives are skipped.
+    unsafe { try! std::env::set_var("LOGTEST_FILTER", "debug,bogus"); }
+    pkg::init_from_env("LOGTEST_FILTER");
+    expect(pkg::enabled(Level::Debug) && !pkg::enabled(Level::Trace), "from env");
+    unsafe { try! std::env::remove_var("LOGTEST_FILTER"); }
+    pkg::init_from_env("LOGTEST_FILTER", "error");
+    expect(pkg::enabled(Level::Error) && !pkg::enabled(Level::Warn), "default when unset");
+
+    pkg::reset();
+    expect(!pkg::enabled(Level::Error), "reset");
+}

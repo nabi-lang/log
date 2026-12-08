@@ -1,0 +1,75 @@
+use sup::expect;
+use pkg::{Level, Record, Value, kv, rfc3339};
+use std::time::SystemTime;
+
+fn at(fields: List<pkg::Field>) -> Record {
+    let r = Record::new(Level::Info, "db", "hi", fields);
+    r.time = SystemTime::from_unix(0, 5000000u32);
+    r
+}
+
+#[test]
+fn values() {
+    expect(kv("a", "x").value == Value::Str("x"), "str");
+    expect(kv("a", 'c').value == Value::Str("c"), "char");
+    expect(kv("a", -3i8).value == Value::Int(-3), "i8");
+    expect(kv("a", 65535u16).value == Value::Int(65535), "u16");
+    expect(kv("a", 4294967295u32).value == Value::Int(4294967295), "u32");
+    expect(kv("a", 9223372036854775807u64).value == Value::Int(9223372036854775807), "u64 max i64");
+    expect(kv("a", 18446744073709551615u64).value == Value::Str("18446744073709551615"), "u64 past i64");
+    expect(kv("a", 7usize).value == Value::Int(7), "usize");
+    expect(kv("a", 1.5f32).value == Value::Float(1.5), "f32");
+    expect(kv("a", false).value == Value::Bool(false), "bool");
+    expect(kv("a", Value::Int(1)).value == Value::Int(1), "value");
+}
+
+#[test]
+fn timestamps() {
+    expect(rfc3339(SystemTime::from_unix(0, 0u32)) == "1970-01-01T00:00:00.000Z", "epoch");
+    expect(rfc3339(SystemTime::from_unix(951782400, 999999999u32)) == "2000-02-29T00:00:00.999Z", "leap day, ms truncated");
+    expect(rfc3339(SystemTime::from_unix(-1, 0u32)) == "1969-12-31T23:59:59.000Z", "before the epoch");
+    expect(rfc3339(SystemTime::from_unix(4102444799, 1000000u32)) == "2099-12-31T23:59:59.001Z", "2099");
+    let now = rfc3339(SystemTime::now());
+    expect(now.len() == 24 && now.ends_with("Z") && now[10:11] == "T", f"now: {now}");
+}
+
+#[test]
+fn text() {
+    expect(at([]).to_text() == "1970-01-01T00:00:00.005Z INFO  db: hi", at([]).to_text());
+    let r = at([kv("a", ""), kv("b", "x y"), kv("c", "q\"\\"), kv("d", "l\n\t\r"), kv("e", "k=v"), kv("f", "\u{1}"), kv("g", "é"), kv("n", 2.5), kv("t", true), kv("big", 1e300), kv("tiny", 2.5e-9)]);
+    let want = "INFO  db: hi a=\"\" b=\"x y\" c=\"q\\\"\\\\\" d=\"l\\n\\t\\r\" e=\"k=v\" f=\"\\u{1}\" g=é n=2.5 t=true big=1e300 tiny=2.5e-9";
+    expect(r.to_text(false) == want, r.to_text(false));
+    let e = Record::new(Level::Error, "", "x", []);
+    expect(e.to_text(false, true) == "\x1b[1;31mERROR\x1b[0m x", "color");
+    expect(Record::new(Level::Trace, "", "x", []).to_text(false) == "TRACE x", "pad");
+}
+
+#[test]
+fn json() {
+    let r = at([kv("s", "a\"b\\c\n\u{1}\u{7f}"), kv("i", -4), kv("f", 3.0), kv("g", 1e300), kv("b", true)]);
+    let want = "{\"time\":\"1970-01-01T00:00:00.005Z\",\"level\":\"info\",\"target\":\"db\",\"msg\":\"hi\",\"s\":\"a\\\"b\\\\c\\n\\u0001\\u007f\",\"i\":-4,\"f\":3.0,\"g\":1e300,\"b\":true}";
+    expect(r.to_json() == want, r.to_json());
+    let nan = at([kv("x", 0.0 / 0.0), kv("y", 1.0 / 0.0)]).to_json();
+    expect(nan.ends_with("\"x\":\"NaN\",\"y\":\"inf\"}") || nan.ends_with("\"x\":\"NaN\",\"y\":\"Infinity\"}"), nan);
+    let reserved = at([kv("time", 1), kv("level", 2), kv("target", 3), kv("msg", 4), kv("other", 5)]).to_json();
+    expect(reserved.ends_with("\"_time\":1,\"_level\":2,\"_target\":3,\"_msg\":4,\"other\":5}"), reserved);
+    let untargeted = Record::new(Level::Warn, "", "m", []).to_json();
+    expect(!untargeted.contains("target") && untargeted.contains("\"level\":\"warn\",\"msg\":\"m\"}"), untargeted);
+}
+
+#[test]
+fn json_parses_as_json() {
+    // Every control character, quotes and non-ASCII survive a JSON reader.
+    let s = StrBuf::new();
+    for n in 0u32..0x80u32 { s.push(char::from_u32(n) ?? ' '); }
+    s.push_str("한글 \u{1F98B}");
+    let j = at([kv("all", s.to_str())]).to_json();
+    for c in j.chars() { expect((c as u32) >= 0x20u32 && c != '\u{7f}', "no raw control char"); }
+    expect(j.contains("\\u0000") && j.contains("\\u001f") && j.contains("한글 \u{1F98B}"), "escapes");
+}
+
+#[test]
+fn field_lookup() {
+    let r = at([kv("a", 1), kv("b", 2), kv("a", 3)]);
+    expect(r.field("a") == Value::Int(3) && r.field("b") == Value::Int(2) && r.field("c") == none, "last wins");
+}

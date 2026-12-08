@@ -1,0 +1,78 @@
+use sup::expect;
+use pkg::{Filter, FilterError, Level};
+
+fn err(text: str) -> str {
+    try { _ = try Filter::parse(text); "" } catch e { e.msg }
+}
+
+#[test]
+fn defaults() {
+    let f = try! Filter::parse("");
+    expect(f.level_for("x") == Level::Error, "empty is error");
+    expect(Filter::new(none).max() == none, "off");
+    let blank = try! Filter::parse(" , ,");
+    expect(f"{blank}" == "error", "blank directives");
+}
+
+#[test]
+fn levels_and_targets() {
+    let f = try! Filter::parse("warn,http=debug,db::pool=trace,db=off");
+    expect(f.level_for("") == Level::Warn, "default");
+    expect(f.level_for("http") == Level::Debug && f.level_for("http::client") == Level::Debug, "http");
+    expect(f.level_for("httpx") == Level::Warn, "not a child");
+    expect(f.level_for("db") == none && f.level_for("db::query") == none, "db off");
+    expect(f.level_for("db::pool") == Level::Trace && f.level_for("db::pool::conn") == Level::Trace, "longest wins");
+    expect(f.max() == Level::Trace, "max");
+    expect(f.enabled(Level::Error, "a") && !f.enabled(Level::Info, "a"), "enabled");
+}
+
+#[test]
+fn later_directive_wins() {
+    let f = try! Filter::parse("info,db=trace,db=warn,debug");
+    expect(f.level_for("db") == Level::Warn, "target replaced");
+    expect(f.level_for("x") == Level::Debug, "default replaced");
+}
+
+#[test]
+fn case_and_spaces() {
+    let f = try! Filter::parse("  INFO , Db = Debug ");
+    expect(f.level_for("Db") == Level::Debug, "target kept as written");
+    expect(f.level_for("x") == Level::Info, "upper level");
+    expect(f.level_for("db") == Level::Info, "targets are case-sensitive");
+}
+
+#[test]
+fn display_round_trip() {
+    let f = try! Filter::parse("warn,a::b=trace,a=info,c=off");
+    let s = f"{f}";
+    expect(s == "warn,a=info,c=off,a::b=trace" || s == "warn,c=off,a=info,a::b=trace", f"display: {s}");
+    let g = try! Filter::parse(s);
+    for t in ["", "a", "a::b", "a::b::c", "c", "d"] {
+        expect(f.level_for(t) == g.level_for(t), f"same for {t}");
+    }
+}
+
+#[test]
+fn builder() {
+    let f = Filter::new(Level::Warn).with("db", Level::Trace).with("db::pool", none).with("db", Level::Debug);
+    expect(f.level_for("db") == Level::Debug, "replaced");
+    expect(f.level_for("db::pool") == none, "off child");
+    expect(f.level_for("x") == Level::Warn, "default");
+}
+
+#[test]
+fn errors_say_what_to_write() {
+    expect(err("inof") == "`inof` is not a level; write one of off, error, warn, info, debug, trace (did you mean `info`?), or `target=level` (`db=debug`)", err("inof"));
+    expect(err("inof").starts_with("`inof` is not a level; write one of off, error, warn, info, debug, trace (did you mean `info`?)"), err("inof"));
+    expect(err("db=loud") == "`loud` in `db=loud` is not a level; write one of off, error, warn, info, debug, trace", err("db=loud"));
+    expect(err("db=dbeug").ends_with("(did you mean `debug`?)"), "swap hint");
+    expect(err("=info") == "`=info` names no target: write `target=info` (`db=info`), or `info` alone for every target", err("=info"));
+    expect(err("a b=info").starts_with("`a b` in `a b=info` is not a target"), err("a b=info"));
+    expect(err("db::=info").starts_with("`db::` in"), "empty segment");
+    expect(err("http").ends_with("(or `http=trace` to log everything from target `http`)"), err("http"));
+    let (f, errs) = Filter::parse_lenient("debug,bogus,x=trace,y=?");
+    expect(errs.len() == 2 && errs[0].directive == "bogus" && errs[1].directive == "y=?", "lenient errors");
+    expect(f.level_for("x") == Level::Trace && f.level_for("z") == Level::Debug, "lenient keeps the rest");
+    let e: FilterError = errs[0];
+    expect(f"{e}" == e.msg, "display");
+}
