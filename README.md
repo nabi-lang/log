@@ -18,7 +18,7 @@ picks the level per target, from `NABI_LOG` or from code.
 nabi add log
 ```
 
-Needs Nabi 0.1.13 or later.
+Needs Nabi 0.2 or later.
 
 ## Usage
 
